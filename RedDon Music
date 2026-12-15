@@ -1,0 +1,409 @@
+# ======= requirements.txt =======
+# Install dependencies with: python -m pip install Flask Werkzeug
+# pywebview
+
+# ======= app.py =======
+"""
+REDDON MUSIC Flask Application
+--------------------------------
+A beginner‑friendly music library web app with desktop launcher support.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+from flask import (  # type: ignore[reportMissingImports]
+    Flask,
+    render_template,
+    request,
+    redirect,
+    url_for,
+    send_from_directory,
+    flash,
+    jsonify,
+    g,
+)
+from werkzeug.utils import secure_filename  # type: ignore[reportMissingImports]
+
+# ---------- Configuration ----------
+UPLOAD_FOLDER = Path("uploads")
+ALLOWED_EXTENSIONS = {".mp3", ".wav", ".ogg"}
+MAX_CONTENT_LENGTH = 10 * 1024 * 1024  # 10 MB
+DATABASE = "music.db"
+
+# ---------- Flask App ----------
+app = Flask(__name__)
+app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
+app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
+app.secret_key = "super-secret-key"  # Replace with a random key in production
+
+# ---------- Database helpers ----------
+def get_db() -> sqlite3.Connection:
+    """Return a database connection, creating one if necessary."""
+    db = getattr(g, "_database", None)
+    if db is None:
+        db = g._database = sqlite3.connect(DATABASE)
+        db.row_factory = sqlite3.Row
+    return db
+
+
+def init_db() -> None:
+    """Create tables if they don't exist."""
+    db = get_db()
+    cursor = db.cursor()
+    cursor.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS tracks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filename TEXT NOT NULL,
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL,
+            upload_date TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS playlists (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS playlist_tracks (
+            playlist_id INTEGER,
+            track_id INTEGER,
+            PRIMARY KEY (playlist_id, track_id),
+            FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE,
+            FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE CASCADE
+        );
+        """
+    )
+    db.commit()
+
+
+@app.teardown_appcontext
+def close_connection(exception: Any) -> None:
+    """Close the database connection at request end."""
+    db = getattr(g, "_database", None)
+    if db is not None:
+        db.close()
+
+
+# Initialize the schema when the application is imported by a WSGI server too.
+with app.app_context():
+    init_db()
+
+
+# ---------- Utility functions ----------
+def allowed_file(filename: str) -> bool:
+    """Check if the file has an allowed audio extension."""
+    return Path(filename).suffix.lower() in ALLOWED_EXTENSIONS
+
+
+def get_tracks() -> List[Dict[str, Any]]:
+    """Retrieve all tracks from the database."""
+    db = get_db()
+    cur = db.execute("SELECT * FROM tracks ORDER BY upload_date DESC")
+    return [dict(row) for row in cur.fetchall()]
+
+
+def search_tracks(query: str) -> List[Dict[str, Any]]:
+    """Search tracks by title or artist."""
+    db = get_db()
+    cur = db.execute(
+        """
+        SELECT * FROM tracks
+        WHERE title LIKE ? OR artist LIKE ?
+        ORDER BY upload_date DESC
+        """,
+        (f"%{query}%", f"%{query}%"),
+    )
+    return [dict(row) for row in cur.fetchall()]
+
+
+def get_playlists() -> List[Dict[str, Any]]:
+    """Retrieve all playlists."""
+    db = get_db()
+    cur = db.execute("SELECT * FROM playlists")
+    return [dict(row) for row in cur.fetchall()]
+
+
+def get_playlist_tracks(playlist_id: int) -> List[Dict[str, Any]]:
+    """Retrieve tracks belonging to a playlist."""
+    db = get_db()
+    cur = db.execute(
+        """
+        SELECT t.* FROM tracks t
+        JOIN playlist_tracks pt ON t.id = pt.track_id
+        WHERE pt.playlist_id = ?
+        """,
+        (playlist_id,),
+    )
+    return [dict(row) for row in cur.fetchall()]
+
+
+# ---------- Routes ----------
+@app.route("/")
+def index() -> str:
+    """Home page showing all tracks."""
+    tracks = get_tracks()
+    playlists = get_playlists()
+    return render_template("index.html", tracks=tracks, playlists=playlists)
+
+
+@app.route("/upload", methods=["POST"])
+def upload() -> str:
+    """Handle audio file uploads."""
+    if "file" not in request.files:
+        flash("No file part")
+        return redirect(url_for("index"))
+    file = request.files["file"]
+    if file.filename == "":
+        flash("No selected file")
+        return redirect(url_for("index"))
+    if file and allowed_file(file.filename):
+        filename = secure_filename(file.filename)
+        save_path = app.config["UPLOAD_FOLDER"] / filename
+        # Ensure uploads folder exists
+        app.config["UPLOAD_FOLDER"].mkdir(parents=True, exist_ok=True)
+        file.save(save_path)
+
+        # Extract metadata from form or use filename as title
+        title = request.form.get("title") or filename.rsplit(".", 1)[0]
+        artist = request.form.get("artist") or "Unknown Artist"
+
+        db = get_db()
+        db.execute(
+            """
+            INSERT INTO tracks (filename, title, artist, upload_date)
+            VALUES (?, ?, ?, ?)
+            """,
+            (filename, title, artist, datetime.utcnow().isoformat()),
+        )
+        db.commit()
+        flash("Upload successful")
+    else:
+        flash("Invalid file type")
+    return redirect(url_for("index"))
+
+
+@app.route("/uploads/<path:filename>")
+def uploaded_file(filename: str) -> Any:
+    """Serve uploaded audio files securely."""
+    return send_from_directory(app.config["UPLOAD_FOLDER"], filename)
+
+
+@app.route("/search")
+def search() -> str:
+    """Search tracks via query parameter."""
+    q = request.args.get("q", "")
+    tracks = search_tracks(q) if q else get_tracks()
+    return render_template("index.html", tracks=tracks, playlists=get_playlists())
+
+
+@app.route("/playlists/create", methods=["POST"])
+def create_playlist() -> Any:
+    """Create a new playlist."""
+    name = request.form.get("name")
+    if not name:
+        flash("Playlist name required")
+        return redirect(url_for("index"))
+    db = get_db()
+    db.execute("INSERT INTO playlists (name) VALUES (?)", (name,))
+    db.commit()
+    flash(f"Playlist '{name}' created")
+    return redirect(url_for("index"))
+
+
+@app.route("/playlists/<int:playlist_id>/add", methods=["POST"])
+def add_to_playlist(playlist_id: int) -> Any:
+    """Add a track to a playlist."""
+    track_id = request.form.get("track_id")
+    if not track_id:
+        flash("No track selected")
+        return redirect(url_for("index"))
+    db = get_db()
+    db.execute(
+        "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id) VALUES (?, ?)",
+        (playlist_id, track_id),
+    )
+    db.commit()
+    flash("Track added to playlist")
+    return redirect(url_for("index"))
+
+
+@app.route("/playlists/<int:playlist_id>/remove", methods=["POST"])
+def remove_from_playlist(playlist_id: int) -> Any:
+    """Remove a track from a playlist."""
+    track_id = request.form.get("track_id")
+    if not track_id:
+        flash("No track selected")
+        return redirect(url_for("index"))
+    db = get_db()
+    db.execute(
+        "DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?",
+        (playlist_id, track_id),
+    )
+    db.commit()
+    flash("Track removed from playlist")
+    return redirect(url_for("index"))
+
+
+# ---------- Desktop Launcher ----------
+def launch_desktop() -> None:
+    """Attempt to launch the app in a native window using pywebview."""
+    try:
+        import webview  # type: ignore
+    except ImportError:
+        print("pywebview not installed. Run the web app in a browser instead.")
+        app.run(host="127.0.0.1", port=5000, debug=False)
+        return
+
+    # Start Flask in a background thread
+    from threading import Thread
+
+    def run_flask():
+        app.run(host="127.0.0.1", port=5000, debug=False)
+
+    thread = Thread(target=run_flask, daemon=True)
+    thread.start()
+
+    # Create the native window
+    window = webview.create_window("REDDON MUSIC", "http://127.0.0.1:5000")
+    webview.start()
+
+
+# ---------- Main ----------
+if __name__ == "__main__":
+    # Ensure database and uploads folder exist
+    os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+    launch_desktop()
+    # If pywebview was unavailable, the above will just start the Flask server;
+    # you can access it at http://127.0.0.1:5000 in a browser.
+
+# ======= templates/index.html =======
+"""
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>REDDON MUSIC</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header>
+    <h1>REDDON MUSIC</h1>
+  </header>
+  <main>
+    <section id="upload">
+      <h2>Upload Your Music</h2>
+      <form action="{{ url_for('upload') }}" method="post" enctype="multipart/form-data">
+        <input type="file" name="file" accept=".mp3,.wav,.ogg" required>
+        <input type="text" name="title" placeholder="Title">
+        <input type="text" name="artist" placeholder="Artist">
+        <button type="submit">Upload</button>
+      </form>
+    </section>
+
+    <section id="search">
+      <h2>Search</h2>
+      <form action="{{ url_for('search') }}" method="get">
+        <input type="text" name="q" placeholder="Search by title or artist">
+        <button type="submit">Go</button>
+      </form>
+    </section>
+
+    <section id="playlists">
+      <h2>Playlists</h2>
+      <form action="{{ url_for('create_playlist') }}" method="post">
+        <input type="text" name="name" placeholder="New playlist name" required>
+        <button type="submit">Create</button>
+      </form>
+      <ul>
+        {% for pl in playlists %}
+          <li>{{ pl.name }}</li>
+        {% endfor %}
+      </ul>
+    </section>
+
+    <section id="library">
+      <h2>Music Library</h2>
+      {% for track in tracks %}
+      <div class="track">
+        <h3>{{ track.title }} <span class="artist">by {{ track.artist }}</span></h3>
+        <audio controls src="{{ url_for('uploaded_file', filename=track.filename) }}"></audio>
+        <form action="{{ url_for('add_to_playlist', playlist_id=1) }}" method="post" style="display:inline;">
+          <input type="hidden" name="track_id" value="{{ track.id }}">
+          <button type="submit">Add to Playlist</button>
+        </form>
+      </div>
+      {% else %}
+      <p>No tracks found.</p>
+      {% endfor %}
+    </section>
+  </main>
+  <footer>
+    <p>© 2026 REDDON MUSIC – All rights reserved.</p>
+  </footer>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
+"""
+
+# ======= static/style.css =======
+"""
+/* Basic styling with matte black background and gold accents */
+body {
+    margin: 0;
+    font-family: Arial, sans-serif;
+    background: #111;
+    color: #eee;
+}
+header, footer {
+    background: #222;
+    padding: 1rem;
+    text-align: center;
+}
+h1, h2 {
+    color: #d4af37; /* gold */
+}
+a {
+    color: #d4af37;
+}
+section {
+    padding: 1rem;
+}
+input, button {
+    padding: 0.5rem;
+    margin: 0.2rem;
+    border: none;
+    border-radius: 4px;
+}
+input[type="text"], input[type="file"] {
+    width: 200px;
+}
+button {
+    background: #d4af37;
+    color: #111;
+    cursor: pointer;
+}
+button:hover {
+    background: #b08d2e;
+}
+.track {
+    margin-bottom: 1rem;
+    padding-bottom: 1rem;
+    border-bottom: 1px solid #444;
+}
+.artist {
+    font-size: 0.9rem;
+    color: #bbb;
+}
+"""
+
+# ======= static/app.js =======
+"""
+// Placeholder for future JavaScript enhancements
+// Currently, the app relies on basic form submissions and HTML5 audio
+"""
+
